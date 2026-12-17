@@ -82,6 +82,11 @@ type Backend interface {
 	Kind() model.ServerKind
 	Resolve(ctx context.Context, server model.Server, itemID string) (ResolvedSource, error)
 	TestConnection(ctx context.Context, server model.Server) error
+	// CheckHealth (2026-12-16) goes past TestConnection's "it answers"
+	// to what a capture actually needs: the stored sign-in is accepted
+	// and a real video file can be read. Never returns an error — every
+	// failure is described in the returned ServerHealth itself.
+	CheckHealth(ctx context.Context, server model.Server) model.ServerHealth
 }
 
 // LocalPath translates rawPath — the file path a media server ITSELF

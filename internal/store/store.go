@@ -571,6 +571,25 @@ func (s *Store) SetServerReachability(id string, reachable bool) error {
 	return nil
 }
 
+// RecordServerHealth stores the result of a full pipeline check (see
+// model.ServerHealth) and keeps LastReachable/LastCheckedAt in step
+// with it, touching nothing else on the server — a background check
+// must never clobber a concurrent Setup-page edit.
+func (s *Store) RecordServerHealth(id string, h model.ServerHealth) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, srv := range s.data.Servers {
+		if srv.ID == id {
+			hc := h
+			s.data.Servers[i].Health = &hc
+			s.data.Servers[i].LastReachable = h.Reachable
+			s.data.Servers[i].LastCheckedAt = h.CheckedAt
+			return s.writeLocked()
+		}
+	}
+	return nil
+}
+
 // --- Jobs ---
 
 // SubmitJob is the idempotent insert docs/API.md describes: a job

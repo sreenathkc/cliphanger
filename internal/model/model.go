@@ -87,7 +87,49 @@ type Server struct {
 	// Best-effort, not live — see PublicServer.Reachable's own comment.
 	LastReachable bool      `json:"lastReachable"`
 	LastCheckedAt time.Time `json:"lastCheckedAt"`
+
+	// Health is the result of the last full pipeline check (2026-12-16,
+	// real incident: Setup said "reachable" while every capture failed
+	// on a stale Plex sign-in). "Reachable" only ever meant the server
+	// answered; Health also says whether ClipHanger's sign-in is
+	// accepted and whether a real video file can be read — the two
+	// things a capture actually needs. Nil until the first check runs.
+	Health *ServerHealth `json:"health,omitempty"`
 }
+
+// ServerHealth is what a capture needs from a server, checked step by
+// step: reachable → signed in → can read a real video file. Crosses
+// the wire as-is on GET /servers (no credential in it — Message is
+// built from fixed text, never from a URL or a raw server body).
+//
+// SignedIn and CanReadFiles are tri-state: null means "not tested" —
+// the step before it failed (can't test a sign-in on a server that
+// didn't answer), the kind has no sign-in at all (a local mount), or
+// there was no file to try (an empty library). false always means a
+// real, confirmed failure.
+type ServerHealth struct {
+	Reachable    bool  `json:"reachable"`
+	SignedIn     *bool `json:"signedIn"`
+	CanReadFiles *bool `json:"canReadFiles"`
+	// Problem is a short machine-readable code for the first failing
+	// step, so a client can react without parsing Message: one of
+	// "unreachable", "signin", "notfound", "outside_source", "other".
+	// Empty when everything checked passed.
+	Problem string `json:"problem,omitempty"`
+	// Message is one short human sentence, ready to show as-is. Empty
+	// when everything checked passed and nothing needs saying.
+	Message   string    `json:"message,omitempty"`
+	CheckedAt time.Time `json:"checkedAt"`
+}
+
+// OK reports whether nothing checked failed. A step that wasn't tested
+// (nil) doesn't count as a failure.
+func (h ServerHealth) OK() bool {
+	return h.Reachable && (h.SignedIn == nil || *h.SignedIn) && (h.CanReadFiles == nil || *h.CanReadFiles)
+}
+
+// Bool is a small helper for ServerHealth's tri-state fields.
+func Bool(b bool) *bool { return &b }
 
 // PublicServer is the ONLY shape of a Server a client ever sees — GET
 // /servers is explicitly "read-only and credential-free" (API.md). No
@@ -100,10 +142,14 @@ type PublicServer struct {
 	Kind      ServerKind `json:"kind"`
 	Name      string     `json:"name"`
 	Reachable bool       `json:"reachable"`
+	// Health (2026-12-16) is optional and additive: absent until the
+	// server's first full check has run. Existing clients that only
+	// read the four fields above keep working unchanged.
+	Health *ServerHealth `json:"health,omitempty"`
 }
 
 func (s Server) Public() PublicServer {
-	return PublicServer{ID: s.ID, Kind: s.Kind, Name: s.Name, Reachable: s.LastReachable}
+	return PublicServer{ID: s.ID, Kind: s.Kind, Name: s.Name, Reachable: s.LastReachable, Health: s.Health}
 }
 
 // JobState is one of the four states a Job moves through, always in
@@ -168,15 +214,15 @@ type Job struct {
 	// that already resolves the file — see backend.ResolvedSource.Title.
 	// Best-effort: empty when a backend couldn't get one (Jellyfin's
 	// own lookup failing, say), never a reason to fail the job.
-	Title          string     `json:"title,omitempty"`
-	State          JobState   `json:"state"`
-	Error          string     `json:"error,omitempty"`
-	FrameCount     int        `json:"frameCount,omitempty"`
-	StillBytes     int        `json:"stillBytes,omitempty"`
-	ClipBytes      int        `json:"clipBytes,omitempty"`
-	MediaInfo      *MediaInfo `json:"mediaInfo,omitempty"`
-	UpdatedAt      time.Time  `json:"updatedAt"`
-	CreatedAt      time.Time  `json:"createdAt"`
+	Title      string     `json:"title,omitempty"`
+	State      JobState   `json:"state"`
+	Error      string     `json:"error,omitempty"`
+	FrameCount int        `json:"frameCount,omitempty"`
+	StillBytes int        `json:"stillBytes,omitempty"`
+	ClipBytes  int        `json:"clipBytes,omitempty"`
+	MediaInfo  *MediaInfo `json:"mediaInfo,omitempty"`
+	UpdatedAt  time.Time  `json:"updatedAt"`
+	CreatedAt  time.Time  `json:"createdAt"`
 	// StartedAt is when a WORKER actually picked this job up (stamped by
 	// Store.NextQueued, the queued→running transition) — distinct from
 	// CreatedAt, which is when the client submitted it and can sit

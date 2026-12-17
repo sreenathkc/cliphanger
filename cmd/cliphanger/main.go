@@ -17,6 +17,7 @@ import (
 
 	"github.com/sreenathkc/cliphanger/internal/api"
 	"github.com/sreenathkc/cliphanger/internal/backend"
+	"github.com/sreenathkc/cliphanger/internal/health"
 	"github.com/sreenathkc/cliphanger/internal/queue"
 	"github.com/sreenathkc/cliphanger/internal/store"
 	"github.com/sreenathkc/cliphanger/internal/web"
@@ -115,9 +116,11 @@ func main() {
 	)
 
 	q := queue.New(st, registry, mediaDir, jobTimeout, logger)
+	// Full per-server pipeline check (2026-12-16) — see package health.
+	monitor := health.New(st, registry, logger)
 
 	apiServer := api.New(st, q, logger)
-	webServer, err := web.New(st, q, registry, mediaDir, dataDir, logger)
+	webServer, err := web.New(st, q, registry, monitor, mediaDir, dataDir, logger)
 	if err != nil {
 		logger.Error("initializing web UI", "error", err)
 		os.Exit(1)
@@ -145,6 +148,7 @@ func main() {
 	defer stop()
 
 	go q.Run(ctx)
+	go monitor.Run(ctx)
 
 	httpServer := &http.Server{
 		Addr:              ":" + port,

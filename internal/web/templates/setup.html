@@ -18,6 +18,7 @@
       {{if .LastReachable}}<span class="pill done">reachable</span>{{else}}<span class="pill failed">unreachable</span>{{end}}
     </div>
   </div>
+  {{template "serverHealth" .}}
   {{if and (eq .Kind "local") .LastAttemptedPath (ne .LastAttemptedPath .LocalPathFrom)}}
   <div class="flash" style="margin-top:10px; margin-bottom:0;">
     A recent attempt through this mount used a path that doesn't match your current prefix:

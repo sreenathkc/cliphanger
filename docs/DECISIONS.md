@@ -371,6 +371,36 @@ applies for anyone who chooses to turn it on.
 
 ---
 
+## Health means "a capture would work", not "the server answers" (2026-12-16)
+
+Real incident: every capture failed with a wall of ffmpeg banner ending
+in "HTTP error 503", while Setup showed the Plex server as "reachable".
+The cause was ClipHanger's stored Plex sign-in having gone stale; it
+took a long guessing session to find. Two decisions came out of it:
+
+- **Check the source before ffmpeg.** A small authenticated `Range` read
+  of the exact URL ffmpeg will open. A refused sign-in, a missing file or
+  a server that doesn't answer becomes one short sentence in the job's
+  `error` (`internal/backend/sourcecheck.go` is the only place that
+  wording lives, shared with the health check). Local file paths skip it:
+  their backend already stat'ed the file.
+- **Each server gets a full pipeline check**: reachable → signed in →
+  can read a real video file, every 45 minutes, on *Test connection*,
+  and on adding a server. The file step is not redundant with the
+  sign-in step: in the incident the library API still accepted the token
+  while the file itself was refused. Results are on Setup, Health and in
+  `GET /servers` as an optional `health` object, so a client can tell its
+  user what's wrong before they ask for a capture. A Plex sign-in failure
+  gets a *Sign in again* button that swaps the token in place, keeping
+  the `serverId` clients already hold.
+
+A failed capture updates the stored health too (a successful one marks
+it all good), so the next `GET /servers` reflects what just happened
+without waiting for the background check. A single missing file does
+not: that's about the file, not the server.
+
+---
+
 ## Naming
 
 **ClipHanger** — a wright makes things (playwright, shipwright); this
