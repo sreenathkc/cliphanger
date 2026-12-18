@@ -29,6 +29,14 @@ http://HOST:32400{key}?X-Plex-Token=TOKEN
 **Trap:** `ratingKey` comes back as a JSON **string** in some responses
 and an **Int** in others. Accept either. This was confirmed the hard way.
 
+**Trap (confirmed 2026-12-16, real incident):** a stale ClipHanger
+sign-in can still be accepted by the library API while
+`/library/parts/...` refuses it with **503 Service Unavailable**, not
+401. The same part URL worked in a browser with a fresh token; with no
+token at all Plex answers 401. Signing in again fixed it. So for Plex,
+treat 401, 403 *and* 503 on a part as "sign in again", and test sign-in
+health by reading a real part, not just by calling the library API.
+
 **Trap:** `/clients` does NOT reliably support `Accept: application/json`
 across server versions and must be parsed as XML. Other endpoints are
 fine with JSON.
@@ -88,6 +96,15 @@ passed to ffmpeg/ffprobe with `-headers` placed *before* `-i`.
 ---
 
 ## ffmpeg invocation
+
+**Check the source in Go first, then quiet ffmpeg.** Before ffmpeg runs,
+ClipHanger reads the first KiB of the exact URL (`Range: bytes=0-1023`,
+same credential ffmpeg would send) and fails the job with one sentence
+if that's refused (`internal/backend/sourcecheck.go`). ffmpeg itself
+runs with `-hide_banner -loglevel error -stats`: no 40-line build
+banner, only real errors, and `-stats` keeps the one-line progress
+report the live log shows (ffmpeg still prints it at `-loglevel error`
+when asked explicitly).
 
 **Keep `-ss` before `-i`.** That makes it an *input* seek, so ffmpeg
 issues an HTTP range request and jumps straight to the timestamp. Placed

@@ -57,11 +57,32 @@ deliberately no client-facing endpoint for it.
       "serverId": "srv_7f3a",
       "kind": "kodi",
       "name": "Living Room Shield",
-      "reachable": true
+      "reachable": true,
+      "health": {
+        "reachable": true,
+        "signedIn": true,
+        "canReadFiles": false,
+        "problem": "signin",
+        "message": "Kodi refused ClipHanger's username/password (HTTP 401). Check them in Kodi (Settings → Services → Control) and in Setup.",
+        "checkedAt": "2026-12-16T09:00:00Z"
+      }
     }
   ]
 }
 ```
+
+`health` (2026-12-16) is **optional**: absent until the server's first
+full check has run. It says whether a capture would actually work, step
+by step — the server answers (`reachable`), ClipHanger's stored sign-in
+is accepted (`signedIn`), and a real video file can be read
+(`canReadFiles`). `signedIn` and `canReadFiles` are `true`, `false`, or
+`null` for *not tested* (the step before failed, there's no sign-in for
+this kind — `local` — or the library has no video to try). `problem` is
+a short code for the first failing step — `unreachable`, `signin`,
+`notfound`, `outside_source` or `other` — absent when nothing failed.
+`message` is one human sentence, safe to show as-is. The check runs in
+the background every 45 minutes, on *Test connection* in Setup, and is
+updated by every capture's own outcome.
 
 `kind` is one of `plex`, `kodi`, `jellyfin`, `local`.
 
@@ -162,7 +183,7 @@ States: `queued` · `running` · `done` · `failed`
 | `resolvedSource` | string? | The actual file/URL `source.itemId` resolved to, already credential-redacted. Set once resolution succeeds — present on a `done` job, and on a `failed` one too if the failure happened after resolving (an ffmpeg error, say) rather than during it (an unknown item, a server that's gone). Absent while still `queued`. |
 | `title` | string? | The item's own display title, straight from the media server (2026-09-22) — same availability as `resolvedSource` above. Best-effort: absent when the backend couldn't get one, never a reason to fail the job. |
 | `state` | enum | One of the four above. |
-| `error` | string? | Human-readable reason when `failed`. Null otherwise. |
+| `error` | string? | Human-readable reason when `failed`. Null otherwise. When the source itself couldn't be read — sign-in refused, file missing, server not answering — this is one short sentence, the same one `GET /servers`' `health.message` carries, e.g. "Plex refused ClipHanger's sign-in (HTTP 503). It may have expired: open Setup and use Sign in with Plex again." |
 | `frameCount` | int? | Frames actually written. **1 means nothing animates — treat as failure.** |
 | `stillBytes` | int? | Size of the generated still, once `done`. |
 | `clipBytes` | int? | Size of the generated clip, once `done`. |

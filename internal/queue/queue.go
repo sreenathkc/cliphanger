@@ -226,6 +226,13 @@ func (q *Queue) process(ctx context.Context, job model.Job) {
 		// uses, just applied to the whole error string here since
 		// there's no ResolvedSource to call it on yet.
 		redacted := backend.Redact(err.Error())
+		// A source problem (refused sign-in, missing file, server not
+		// answering) is stored as its one short sentence alone, without
+		// the "resolving source: …" chain (2026-12-16) — that sentence
+		// is the whole story, and it's what a client shows its user.
+		if se, ok := backend.AsSourceError(err); ok {
+			redacted = backend.Redact(se.Message)
+		}
 		job.State = model.StateFailed
 		job.Error = redacted
 		if updateErr := q.store.UpdateJob(job); updateErr != nil {
@@ -253,8 +260,21 @@ func (q *Queue) process(ctx context.Context, job model.Job) {
 	}
 
 	resolved, err := be.Resolve(ctx, server, job.Source.ItemID)
+	if err == nil {
+		// Check the source BEFORE ffmpeg (2026-12-16, real incident):
+		// one small authenticated read of the exact URL ffmpeg is about
+		// to open, so a refused sign-in or a missing file fails the job
+		// with a plain sentence instead of ffmpeg's banner and a bare
+		// "HTTP error 503". Local paths pass straight through — see
+		// CheckSource.
+		err = backend.CheckSource(ctx, server.Kind, resolved)
+		if err != nil {
+			job.ResolvedSource = resolved.Redacted()
+			job.Title = resolved.Title
+		}
+	}
 	if err != nil {
-		_ = q.store.SetServerReachability(server.ID, false)
+		q.recordSourceProblem(server, err)
 		// Remembered specifically for KindLocal, whose whole failure
 		// mode here is usually "the configured prefix doesn't match
 		// this item's real path" — see Server.LastAttemptedPath's own
@@ -271,7 +291,6 @@ func (q *Queue) process(ctx context.Context, job model.Job) {
 		fail(fmt.Errorf("resolving source: %w", err))
 		return
 	}
-	_ = q.store.SetServerReachability(server.ID, true)
 	// Stashed on the LOCAL job var, not its own store write — `fail` (a
 	// closure over this same var) already persists it as part of every
 	// failure from here on, and the final success path at the end of
@@ -360,7 +379,58 @@ func (q *Queue) process(ctx context.Context, job model.Job) {
 		q.logger.Error("failed to persist done job", "captureId", job.CaptureID, "error", err)
 		return
 	}
+	// A finished capture is first-hand proof the whole pipeline works
+	// for this server right now — the same thing the health check tests.
+	h := model.ServerHealth{Reachable: true, CanReadFiles: model.Bool(true), CheckedAt: time.Now().UTC()}
+	if server.Kind != model.KindLocal {
+		h.SignedIn = model.Bool(true)
+	}
+	_ = q.store.RecordServerHealth(server.ID, h)
 	q.logger.Info("job done", "captureId", job.CaptureID, "frames", clipResult.FrameCount, "clipBytes", clipResult.Bytes)
+}
+
+// recordSourceProblem updates the server's stored health from a job
+// that couldn't read its source, so Setup, Health and GET /servers say
+// what's wrong right away instead of waiting for the next background
+// check. A problem that isn't a recognised *SourceError (an unknown
+// item, a malformed response) only marks the server unreachable, the
+// same as before 2026-12-16.
+func (q *Queue) recordSourceProblem(server model.Server, err error) {
+	se, ok := backend.AsSourceError(err)
+	if !ok {
+		_ = q.store.SetServerReachability(server.ID, false)
+		return
+	}
+	h := model.ServerHealth{
+		Reachable: se.Problem != backend.ProblemUnreachable,
+		Problem:   se.Problem,
+		Message:   se.Message,
+		CheckedAt: time.Now().UTC(),
+	}
+	switch se.Problem {
+	case backend.ProblemSignIn:
+		// Plex can accept the token for its library API but refuse it
+		// for the file itself (the 2026-12-16 incident). A refusal on
+		// the file says nothing new about the API sign-in, so keep what
+		// the last full check found for that; a refusal from the API
+		// itself is a failed sign-in outright.
+		h.CanReadFiles = model.Bool(false)
+		if !se.OnFile {
+			h.SignedIn = model.Bool(false)
+			h.CanReadFiles = nil
+		} else if server.Health != nil && server.Health.Reachable {
+			h.SignedIn = server.Health.SignedIn
+		}
+	case backend.ProblemNotFound, backend.ProblemOutsideSource:
+		// One file that's missing, or outside a Kodi source, says
+		// nothing about the server as a whole — keep whatever the last
+		// full check found.
+		return
+	case backend.ProblemUnreachable:
+	default:
+		h.CanReadFiles = model.Bool(false)
+	}
+	_ = q.store.RecordServerHealth(server.ID, h)
 }
 
 // LiveLog returns the buffered live ffmpeg output for a job that's

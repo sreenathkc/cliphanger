@@ -1,0 +1,20 @@
+{{/* Per-server pipeline health line (2026-12-16) — shared by Setup and
+     Health. "." is a model.Server. See package health and
+     model.ServerHealth for what each step means. */}}
+{{define "serverHealth"}}
+{{if .Health}}
+<div class="health-line" style="margin-top:10px">
+  <span class="pill {{if .Health.OK}}done{{else}}failed{{end}}">{{healthSummary .Health}}</span>
+  {{if .Health.Message}}<div style="margin-top:6px">{{.Health.Message}}</div>{{end}}
+  {{if and (eq .Kind "plex") (eq .Health.Problem "signin")}}
+  <div class="row" style="justify-content:flex-start; gap:10px; margin-top:8px">
+    <button type="button" class="secondary" onclick="plexSignInAgain('{{.ID}}', this)">Sign in again</button>
+    <span class="muted" data-resign-status="{{.ID}}"></span>
+  </div>
+  {{end}}
+  <div class="muted" style="margin-top:4px">Full check {{.Health.CheckedAt.Local.Format "Jan 2 15:04"}} · runs every 45 min and on Test connection</div>
+</div>
+{{else}}
+<div class="muted" style="margin-top:10px">Sign-in and file access not checked yet — use Test connection.</div>
+{{end}}
+{{end}}

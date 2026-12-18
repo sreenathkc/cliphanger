@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/sreenathkc/cliphanger/internal/model"
 )
@@ -80,13 +81,20 @@ func (b *KodiBackend) rpc(ctx context.Context, server model.Server, method strin
 		// explicitly (Settings → Services → Control → Allow remote
 		// control via HTTP), and a connection refused here is
 		// indistinguishable from the box being off. Say both.
-		return fmt.Errorf("reaching Kodi's web server at %s:%d — check \"Allow remote control via HTTP\" is enabled in Kodi's Settings → Services → Control, and that the host/port are correct: %w", server.Host, server.Port, err)
+		//
+		// A *SourceError since 2026-12-16 so a job and the health check
+		// both get this as one sentence, not net/http's error text.
+		se := TransportError(model.KindKodi, err)
+		if se.Problem == ProblemUnreachable {
+			se.Message = "Kodi didn't respond. It may be off or asleep, or its web server may be disabled (Settings → Services → Control → Allow remote control via HTTP)."
+		}
+		return se
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("Kodi returned %d for %s: %s", resp.StatusCode, method, truncate(body, 300))
+	if se := StatusError(model.KindKodi, resp.StatusCode, "the library"); se != nil {
+		return se
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("decoding Kodi response for %s: %w — body: %s", method, err, truncate(body, 300))
@@ -153,12 +161,11 @@ func (b *KodiBackend) Resolve(ctx context.Context, server model.Server, itemID s
 				if localPath, ok := LocalPath(server, details.Result.MovieDetails.File); ok {
 					return ResolvedSource{URL: localPath, Title: details.Result.MovieDetails.Title}, nil
 				}
-				return ResolvedSource{}, fmt.Errorf(
-					"Kodi refused to serve %q (401) — this file is outside a configured Kodi SOURCE. "+
-						"Since Frodo, Kodi's webserver only serves paths inside a source; a file Kodi can PLAY is not necessarily one it will SERVE. "+
-						"Add the containing folder as a source in Kodi, check credentials if one is required, or configure a local path mapping for this server in Setup so ClipHanger can read the file directly.",
-					details.Result.MovieDetails.File,
-				)
+				// Since Frodo, Kodi's webserver only serves paths inside a
+				// source; a file Kodi can PLAY is not necessarily one it
+				// will SERVE. StatusError's wording says so (2026-12-16:
+				// one short sentence instead of a paragraph).
+				return ResolvedSource{}, StatusError(model.KindKodi, http.StatusUnauthorized, "this file")
 			}
 		}
 	}
@@ -177,4 +184,48 @@ func (b *KodiBackend) TestConnection(ctx context.Context, server model.Server) e
 		return fmt.Errorf("unexpected reply from Kodi: %q", pong.Result)
 	}
 	return nil
+}
+
+// CheckHealth (2026-12-16) — same three steps as Plex's: JSONRPC.Ping
+// answers at all (reachable), answers 200 with our credentials rather
+// than 401 (signed in), and the first movie in the library resolves
+// and reads the way a capture would — Resolve's own VFS check and
+// local-path rescue included, then CheckSource. UNVERIFIED against a
+// live Kodi server, like the rest of this backend. Movies only:
+// Resolve itself only handles movieids.
+func (b *KodiBackend) CheckHealth(ctx context.Context, server model.Server) model.ServerHealth {
+	h := model.ServerHealth{CheckedAt: time.Now().UTC(), Reachable: true}
+
+	if err := b.TestConnection(ctx, server); err != nil {
+		return withStepError(h, err, stepSignIn)
+	}
+	h.SignedIn = model.Bool(true)
+
+	var movies struct {
+		Result struct {
+			Movies []struct {
+				MovieID int `json:"movieid"`
+			} `json:"movies"`
+		} `json:"result"`
+	}
+	err := b.rpc(ctx, server, "VideoLibrary.GetMovies", map[string]interface{}{
+		"limits": map[string]int{"start": 0, "end": 1},
+	}, &movies)
+	if err != nil {
+		return withStepError(h, err, stepReadFiles)
+	}
+	if len(movies.Result.Movies) == 0 {
+		h.Message = "Signed in, but there are no movies in Kodi's library to test reading with yet."
+		return h
+	}
+
+	src, err := b.Resolve(ctx, server, strconv.Itoa(movies.Result.Movies[0].MovieID))
+	if err == nil {
+		err = CheckSource(ctx, model.KindKodi, src)
+	}
+	if err != nil {
+		return withStepError(h, err, stepReadFiles)
+	}
+	h.CanReadFiles = model.Bool(true)
+	return h
 }

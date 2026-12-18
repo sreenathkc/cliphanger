@@ -40,6 +40,7 @@ import (
 	"github.com/sreenathkc/cliphanger/docs"
 	"github.com/sreenathkc/cliphanger/internal/backend"
 	"github.com/sreenathkc/cliphanger/internal/extract"
+	"github.com/sreenathkc/cliphanger/internal/health"
 	"github.com/sreenathkc/cliphanger/internal/model"
 	"github.com/sreenathkc/cliphanger/internal/plexauth"
 	"github.com/sreenathkc/cliphanger/internal/queue"
@@ -92,6 +93,7 @@ type Server struct {
 	store    *store.Store
 	queue    *queue.Queue
 	registry *backend.Registry
+	health   *health.Monitor
 	mediaDir string
 	dataDir  string
 	logger   *slog.Logger
@@ -99,12 +101,12 @@ type Server struct {
 	tmpl     *template.Template
 }
 
-func New(st *store.Store, q *queue.Queue, registry *backend.Registry, mediaDir, dataDir string, logger *slog.Logger) (*Server, error) {
-	tmpl, err := template.ParseFS(templateFS, "templates/*.html")
+func New(st *store.Store, q *queue.Queue, registry *backend.Registry, monitor *health.Monitor, mediaDir, dataDir string, logger *slog.Logger) (*Server, error) {
+	tmpl, err := template.New("").Funcs(template.FuncMap{"healthSummary": healthSummary}).ParseFS(templateFS, "templates/*.html")
 	if err != nil {
 		return nil, fmt.Errorf("parsing web templates: %w", err)
 	}
-	s := &Server{store: st, queue: q, registry: registry, mediaDir: mediaDir, dataDir: dataDir, logger: logger, mux: http.NewServeMux(), tmpl: tmpl}
+	s := &Server{store: st, queue: q, registry: registry, health: monitor, mediaDir: mediaDir, dataDir: dataDir, logger: logger, mux: http.NewServeMux(), tmpl: tmpl}
 	s.routes()
 	return s, nil
 }
@@ -138,6 +140,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /setup/plex/pin", s.withLogging(s.requireLogin(s.handleCreatePlexPin)))
 	s.mux.HandleFunc("GET /setup/plex/pin/{id}", s.withLogging(s.requireLogin(s.handlePollPlexPin)))
 	s.mux.HandleFunc("POST /setup/plex/servers", s.withLogging(s.requireLogin(s.handleListPlexServers)))
+	s.mux.HandleFunc("POST /setup/servers/{id}/plex-token", s.withLogging(s.requireLogin(s.handleReplacePlexToken)))
 	s.mux.HandleFunc("POST /setup/servers/{id}/test", s.withLogging(s.requireLogin(s.handleTestServer)))
 	s.mux.HandleFunc("POST /setup/servers/{id}/delete", s.withLogging(s.requireLogin(s.handleDeleteServer)))
 	s.mux.HandleFunc("POST /setup/servers/{id}/adopt-path", s.withLogging(s.requireLogin(s.handleAdoptPath)))
@@ -467,6 +470,12 @@ func (s *Server) handleAddServer(w http.ResponseWriter, r *http.Request) {
 		redirectWithFlash(w, r, "/ui/setup", "Connection verified, but couldn't save that server: "+err.Error(), true)
 		return
 	}
+	// The full check (2026-12-16): added even when it fails, since the
+	// server answered — but say so now, not at the first failed capture.
+	if h := s.health.Check(r.Context(), saved); !h.OK() {
+		redirectWithFlash(w, r, "/ui/setup", fmt.Sprintf("Added %q, but: %s", saved.Name, h.Message), true)
+		return
+	}
 	redirectWithFlash(w, r, "/ui/setup", fmt.Sprintf("Added %q — connection verified.", saved.Name), false)
 }
 
@@ -557,18 +566,70 @@ func (s *Server) handleTestServer(w http.ResponseWriter, r *http.Request) {
 		redirectWithFlash(w, r, "/ui/setup", "That server no longer exists.", true)
 		return
 	}
-	be, err := s.registry.For(srv.Kind)
+	// The full check since 2026-12-16 — reachable, signed in, AND can
+	// read a real video file — not just "it answers", which is exactly
+	// what let a stale Plex sign-in show as "reachable" while every
+	// capture failed.
+	h := s.health.Check(r.Context(), srv)
+	if !h.OK() {
+		redirectWithFlash(w, r, "/ui/setup", fmt.Sprintf("%s: %s", srv.Name, h.Message), true)
+		return
+	}
+	msg := fmt.Sprintf("%s is working (%s).", srv.Name, healthSummary(h))
+	if h.Message != "" {
+		msg = fmt.Sprintf("%s: %s", srv.Name, h.Message)
+	}
+	redirectWithFlash(w, r, "/ui/setup", msg, false)
+}
+
+// handleReplacePlexToken is "Sign in again" for an existing Plex server
+// (2026-12-16): the Setup page runs the same plex.tv PIN flow as adding
+// a server, then posts the fresh token here, which swaps it in place —
+// no remove-and-re-add, so the serverId clients already hold stays the
+// same — and runs the full check straight away. JSON in, JSON out, the
+// token in the body (never a query string, same as
+// handleListPlexServers).
+func (s *Server) handleReplacePlexToken(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Token == "" {
+		writeWebJSON(w, http.StatusBadRequest, map[string]string{"error": "missing token"})
+		return
+	}
+	srv, ok := s.store.GetServer(r.PathValue("id"))
+	if !ok || srv.Kind != model.KindPlex {
+		writeWebJSON(w, http.StatusNotFound, map[string]string{"error": "that Plex server no longer exists"})
+		return
+	}
+	srv.PlexToken = body.Token
+	saved, err := s.store.PutServer(srv)
 	if err != nil {
-		redirectWithFlash(w, r, "/ui/setup", err.Error(), true)
+		writeWebJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	testErr := be.TestConnection(r.Context(), srv)
-	_ = s.store.SetServerReachability(id, testErr == nil)
-	if testErr != nil {
-		redirectWithFlash(w, r, "/ui/setup", fmt.Sprintf("%s: %s", srv.Name, testErr.Error()), true)
-		return
+	h := s.health.Check(r.Context(), saved)
+	writeWebJSON(w, http.StatusOK, map[string]interface{}{"ok": h.OK(), "message": h.Message})
+}
+
+// healthSummary is the one-line "Reachable ✓ · Signed in ✓ · Can read
+// video files ✗" text shown on Setup and Health (template func
+// "healthSummary"). Steps that weren't tested are left out.
+func healthSummary(h model.ServerHealth) string {
+	mark := func(ok bool) string {
+		if ok {
+			return "✓"
+		}
+		return "✗"
 	}
-	redirectWithFlash(w, r, "/ui/setup", fmt.Sprintf("%s is reachable.", srv.Name), false)
+	parts := []string{"Reachable " + mark(h.Reachable)}
+	if h.SignedIn != nil {
+		parts = append(parts, "Signed in "+mark(*h.SignedIn))
+	}
+	if h.CanReadFiles != nil {
+		parts = append(parts, "Can read video files "+mark(*h.CanReadFiles))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {

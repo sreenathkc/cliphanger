@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/sreenathkc/cliphanger/internal/model"
 )
@@ -98,4 +99,21 @@ func (b *LocalBackend) TestConnection(ctx context.Context, server model.Server) 
 		return fmt.Errorf("%q is empty — right mount, but nothing in it (double-check the path)", server.LocalPathTo)
 	}
 	return nil
+}
+
+// CheckHealth (2026-12-16) — a local mount has no sign-in (SignedIn
+// stays nil: not applicable), and "can read files" is exactly what
+// TestConnection already verifies: the mount is attached, is a
+// directory, and is readable from inside this container.
+func (b *LocalBackend) CheckHealth(ctx context.Context, server model.Server) model.ServerHealth {
+	h := model.ServerHealth{CheckedAt: time.Now().UTC()}
+	if err := b.TestConnection(ctx, server); err != nil {
+		h.CanReadFiles = model.Bool(false)
+		h.Problem = ProblemNotFound
+		h.Message = err.Error()
+		return h
+	}
+	h.Reachable = true
+	h.CanReadFiles = model.Bool(true)
+	return h
 }

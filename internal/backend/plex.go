@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 
 	"github.com/sreenathkc/cliphanger/internal/model"
 )
@@ -68,13 +70,14 @@ func (b *PlexBackend) Resolve(ctx context.Context, server model.Server, itemID s
 
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return ResolvedSource{}, fmt.Errorf("reaching Plex server: %w", err)
+		return ResolvedSource{}, TransportError(model.KindPlex, err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 
-	if resp.StatusCode != http.StatusOK {
-		return ResolvedSource{}, fmt.Errorf("Plex returned %d for item %s: %s", resp.StatusCode, itemID, truncate(body, 300))
+	// Mapped to one plain sentence (2026-12-16) — see sourcecheck.go.
+	if se := StatusError(model.KindPlex, resp.StatusCode, "this item"); se != nil {
+		return ResolvedSource{}, se
 	}
 
 	var parsed plexMetadataResponse
@@ -109,7 +112,7 @@ func (b *PlexBackend) TestConnection(ctx context.Context, server model.Server) e
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("reaching Plex server: %w", err)
+		return TransportError(model.KindPlex, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -123,4 +126,122 @@ func truncate(b []byte, n int) string {
 		return string(b)
 	}
 	return string(b[:n]) + "…"
+}
+
+// plexGetJSON GETs path (which must already carry its own query, if
+// any) with the stored token and decodes the JSON body into out.
+// Failures come back as *SourceError so a health check can tell a
+// refused sign-in from a server that didn't answer.
+func (b *PlexBackend) plexGetJSON(ctx context.Context, server model.Server, path, what string, out interface{}) error {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	u := fmt.Sprintf("http://%s:%d%s%sX-Plex-Token=%s", server.Host, server.Port, path, sep, url.QueryEscape(server.PlexToken))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return TransportError(model.KindPlex, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if se := StatusError(model.KindPlex, resp.StatusCode, what); se != nil {
+		return se
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("decoding Plex %s: %w — body: %s", path, err, truncate(body, 300))
+	}
+	return nil
+}
+
+type plexItemsResponse struct {
+	MediaContainer struct {
+		Directory []struct {
+			Key  string `json:"key"`
+			Type string `json:"type"`
+		} `json:"Directory"`
+		Metadata []struct {
+			Media []struct {
+				Part []struct {
+					Key string `json:"key"`
+				} `json:"Part"`
+			} `json:"Media"`
+		} `json:"Metadata"`
+	} `json:"MediaContainer"`
+}
+
+func (r plexItemsResponse) firstPartKey() string {
+	for _, m := range r.MediaContainer.Metadata {
+		for _, media := range m.Media {
+			for _, part := range media.Part {
+				if part.Key != "" {
+					return part.Key
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// CheckHealth tests what a capture actually needs, in order (2026-12-16):
+// the server answers (/identity, no token), ClipHanger's token is
+// accepted (/library/sections), and a real video file can be read
+// (the first Part of a recently added item, read exactly the way a
+// capture reads it — see CheckSource). The last step matters on its
+// own: in the incident that motivated this, the library API still
+// answered while /library/parts refused the stale token with 503.
+func (b *PlexBackend) CheckHealth(ctx context.Context, server model.Server) model.ServerHealth {
+	h := model.ServerHealth{CheckedAt: time.Now().UTC()}
+
+	if err := b.TestConnection(ctx, server); err != nil {
+		if se, ok := AsSourceError(err); ok {
+			return withProblem(h, se)
+		}
+		// Answered, just not with 200 — still reachable; let the
+		// authenticated step below say what's actually wrong.
+	}
+	h.Reachable = true
+
+	var sections plexItemsResponse
+	if err := b.plexGetJSON(ctx, server, "/library/sections", "the library", &sections); err != nil {
+		return withStepError(h, err, stepSignIn)
+	}
+	h.SignedIn = model.Bool(true)
+
+	var recent plexItemsResponse
+	partKey := ""
+	if err := b.plexGetJSON(ctx, server, "/library/recentlyAdded?X-Plex-Container-Start=0&X-Plex-Container-Size=5", "recently added items", &recent); err == nil {
+		partKey = recent.firstPartKey()
+	}
+	// recentlyAdded can list only seasons/albums (no Media of their
+	// own), so fall back to the first movie or episode of each section.
+	for _, dir := range sections.MediaContainer.Directory {
+		if partKey != "" {
+			break
+		}
+		typeNum := map[string]string{"movie": "1", "show": "4"}[dir.Type]
+		if typeNum == "" {
+			continue
+		}
+		var items plexItemsResponse
+		path := fmt.Sprintf("/library/sections/%s/all?type=%s&X-Plex-Container-Start=0&X-Plex-Container-Size=1", url.PathEscape(dir.Key), typeNum)
+		if err := b.plexGetJSON(ctx, server, path, "the library", &items); err == nil {
+			partKey = items.firstPartKey()
+		}
+	}
+	if partKey == "" {
+		h.Message = "Signed in, but there's no video in the library to test reading with yet."
+		return h
+	}
+
+	src := ResolvedSource{URL: fmt.Sprintf("http://%s:%d%s?X-Plex-Token=%s", server.Host, server.Port, partKey, url.QueryEscape(server.PlexToken))}
+	if err := CheckSource(ctx, model.KindPlex, src); err != nil {
+		return withStepError(h, err, stepReadFiles)
+	}
+	h.CanReadFiles = model.Bool(true)
+	return h
 }

@@ -237,6 +237,67 @@
       legacyCopy(text) ? onSuccess() : onFailure();
     }
   }
+
+  // "Sign in again" for an existing Plex server whose sign-in was
+  // refused (2026-12-16) — shown on Setup and Health by the
+  // serverHealth template. Same plex.tv PIN flow as adding a server
+  // (see setup.html's startPlexSignIn), but the token then goes to
+  // /ui/setup/servers/{id}/plex-token, which swaps it into the
+  // existing server (its serverId unchanged) and re-runs the full check.
+  function plexSignInAgain(serverId, btn) {
+    const status = document.querySelector('[data-resign-status="' + serverId + '"]');
+    const say = (text) => { if (status) status.textContent = text; };
+    btn.disabled = true;
+    say('Opening Plex sign-in…');
+    // Open the tab synchronously, inside the click, so popup blockers
+    // allow it; point it at plex.tv once the PIN exists.
+    const tab = window.open('about:blank', '_blank');
+    fetch('/ui/setup/plex/pin', { method: 'POST' })
+      .then(r => r.json())
+      .then(data => {
+        if (data.error) { throw new Error(data.error); }
+        if (tab) { tab.location.href = data.authUrl; } else { window.open(data.authUrl, '_blank'); }
+        say('Waiting for approval in the other tab…');
+        let attempts = 0;
+        const timer = setInterval(() => {
+          if (++attempts > 150) {
+            clearInterval(timer);
+            btn.disabled = false;
+            say('Timed out waiting for approval — try again.');
+            return;
+          }
+          fetch('/ui/setup/plex/pin/' + data.pinId)
+            .then(r => r.json())
+            .then(poll => {
+              if (poll.error) { throw new Error(poll.error); }
+              if (poll.status !== 'done') return;
+              clearInterval(timer);
+              say('Signed in — checking access…');
+              return fetch('/ui/setup/servers/' + encodeURIComponent(serverId) + '/plex-token', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token: poll.token }),
+              })
+                .then(r => r.json())
+                .then(result => {
+                  if (result.error) { throw new Error(result.error); }
+                  showToast(result.ok ? 'Signed in again — captures can read files.' : (result.message || 'Signed in, but the check still fails.'), !result.ok);
+                  setTimeout(() => window.location.reload(), 1200);
+                });
+            })
+            .catch(err => {
+              clearInterval(timer);
+              btn.disabled = false;
+              say('Sign-in failed: ' + err.message);
+            });
+        }, 2000);
+      })
+      .catch(err => {
+        if (tab) tab.close();
+        btn.disabled = false;
+        say('Couldn\'t reach Plex: ' + err.message);
+      });
+  }
 </script>
 </body>
 </html>

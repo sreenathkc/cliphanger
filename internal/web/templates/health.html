@@ -1,6 +1,6 @@
 {{define "health"}}
 <h1>Health</h1>
-<p class="lede">Service version, ffmpeg, and per-server reachability.</p>
+<p class="lede">Service version, ffmpeg, and and whether each server can actually serve captures: reachable, signed in, and able to read a video file.</p>
 
 <div class="card">
   <table>
@@ -15,9 +15,12 @@
 
 <h2>Servers</h2>
 {{range .Servers}}
-<div class="card row">
-  <div><strong>{{.Name}}</strong> <span class="muted">· {{.Kind}}</span></div>
-  {{if .LastReachable}}<span class="pill done">reachable</span>{{else}}<span class="pill failed">unreachable</span>{{end}}
+<div class="card">
+  <div class="row">
+    <div><strong>{{.Name}}</strong> <span class="muted">· {{.Kind}}</span></div>
+    {{if .LastReachable}}<span class="pill done">reachable</span>{{else}}<span class="pill failed">unreachable</span>{{end}}
+  </div>
+  {{template "serverHealth" .}}
 </div>
 {{else}}
 <p class="muted">No servers configured.</p>

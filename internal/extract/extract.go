@@ -54,6 +54,17 @@ func (s Source) scrub(text string) string {
 	return strings.ReplaceAll(text, s.URL, s.RedactedURL)
 }
 
+// quietArgs go first on every ffmpeg run (2026-12-16, real incident):
+// by default ffmpeg opens with ~40 lines of version and build
+// configuration, and a job's Error field ended up as mostly that
+// banner with the one real line ("HTTP error 503") buried at the end.
+// -loglevel error keeps only actual errors; -stats keeps the
+// one-line "frame=… time=…" progress report, which ffmpeg still prints
+// at that log level when asked explicitly — that's what the live log
+// (Source.LogSink) shows for a running job. errorTail drops those
+// progress lines again when building an error.
+var quietArgs = []string{"-hide_banner", "-loglevel", "error", "-stats"}
+
 func (s Source) inputArgs(seekSeconds int) []string {
 	// -ss BEFORE -i is load-bearing, not stylistic (docs/SERVER-NOTES.md):
 	// placed here it becomes an INPUT seek, so ffmpeg issues an HTTP
@@ -61,7 +72,7 @@ func (s Source) inputArgs(seekSeconds int) []string {
 	// decoding from the start of the file. For a scene 95 minutes in,
 	// that's the difference between a couple of seconds and several
 	// minutes of pointless transfer.
-	args := []string{"-ss", strconv.Itoa(seekSeconds)}
+	args := append(append([]string{}, quietArgs...), "-ss", strconv.Itoa(seekSeconds))
 	args = append(args, s.ExtraInputArgs...)
 	args = append(args, "-i", s.URL)
 	return args
@@ -76,7 +87,7 @@ func (s Source) inputArgs(seekSeconds int) []string {
 // starts), but wrong for -t once setpts is in the filter chain, which
 // is exactly Clip's case.
 func (s Source) inputArgsWithDuration(seekSeconds, durationSeconds int) []string {
-	args := []string{"-ss", strconv.Itoa(seekSeconds), "-t", strconv.Itoa(durationSeconds)}
+	args := append(append([]string{}, quietArgs...), "-ss", strconv.Itoa(seekSeconds), "-t", strconv.Itoa(durationSeconds))
 	args = append(args, s.ExtraInputArgs...)
 	args = append(args, "-i", s.URL)
 	return args
@@ -106,6 +117,33 @@ func lastLines(text string, n int) string {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, "\n")
+}
+
+// errorTail is lastLines for ffmpeg's stderr under quietArgs: progress
+// reports ("frame=… time=…", written with \r between updates) and any
+// banner lines are dropped first, so what's left is the error itself.
+func errorTail(text string, n int) string {
+	var kept []string
+	for _, line := range strings.FieldsFunc(text, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		t := strings.TrimSpace(line)
+		if t == "" || isProgressOrBanner(t) {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if len(kept) > n {
+		kept = kept[len(kept)-n:]
+	}
+	return strings.Join(kept, "\n")
+}
+
+func isProgressOrBanner(line string) bool {
+	for _, prefix := range []string{"frame=", "size=", "ffmpeg version", "built with", "configuration:", "libav", "libsw", "libpostproc"} {
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func run(ctx context.Context, name string, args ...string) (stdout, stderr string, err error) {
@@ -147,7 +185,11 @@ func ffmpegError(ctx context.Context, operation, stderr string, scrub func(strin
 			operation,
 		)
 	}
-	return fmt.Errorf("%s failed: %s", operation, scrub(lastLines(stderr, 12)))
+	tail := errorTail(stderr, 6)
+	if tail == "" {
+		tail = "no error output"
+	}
+	return fmt.Errorf("%s failed: %s", operation, scrub(tail))
 }
 
 // Still writes a single JPEG frame to outPath — docs/DECISIONS.md's
@@ -392,6 +434,7 @@ type probeStream struct {
 // which doesn't vary by position within one file.
 func Probe(ctx context.Context, src Source) (*model.MediaInfo, error) {
 	args := src.probeInputArgs()
+	args = append([]string{"-hide_banner"}, args...)
 	args = append(args, "-v", "error", "-print_format", "json", "-show_format", "-show_streams")
 	stdout, stderr, err := run(ctx, "ffprobe", args...)
 	if err != nil {
